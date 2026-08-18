@@ -30,6 +30,33 @@ type adoptOptions struct {
 
 const adoptRecentWindow = 12 * time.Hour
 
+// completeAdoptSessionIDs is the ValidArgsFunction for `session adopt
+// [session-id]`. Adopt takes session IDs from the --from worktree's session
+// store, not the current repo's, so it only offers completions when --from is
+// set — without it there is nothing honest to complete against. Only active
+// sessions are offered (ended ones cannot be adopted). Errors are swallowed
+// because completion runs on every TAB press; an unresolvable source worktree
+// just yields no suggestions.
+func completeAdoptSessionIDs(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		// Session ID is a single positional; nothing to complete past it.
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	from, err := cmd.Flags().GetString("from")
+	if err != nil || from == "" {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	store, _, _, err := stateStoreForWorktree(cmd.Context(), from)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	states, err := store.List(cmd.Context())
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return sessionIDCompletions(states), cobra.ShellCompDirectiveNoFileComp
+}
+
 func newAdoptCmd() *cobra.Command {
 	var opts adoptOptions
 
@@ -48,7 +75,8 @@ session state file to the current worktree and requires --force or --yes.`,
 		Example: `  entire session adopt 019ed5fe-ec49-7a72-89fd-f38e323f5448 --from ../cli
   entire session adopt --from /path/to/source/worktree
   entire session adopt --from ../source-worktree --yes`,
-		Args: cobra.MaximumNArgs(1),
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: completeAdoptSessionIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sessionID := ""
 			if len(args) > 0 {

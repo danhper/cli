@@ -3345,3 +3345,150 @@ func TestSessionPhaseLabel(t *testing.T) {
 		})
 	}
 }
+
+func TestCompleteSessionIDs(t *testing.T) {
+	setupStopTestRepo(t)
+
+	now := time.Now()
+	// Two sessions, newest first; the newer one has a prompt (its title) and
+	// an agent, the older one is ended (and thus must not be offered).
+	newer := makeSessionState("session-complete-newer", session.PhaseIdle)
+	newer.StartedAt = now.Add(-time.Hour)
+	newer.LastPrompt = "fix the login bug"
+	newer.AgentType = agent.AgentTypeGemini
+	if err := strategy.SaveSessionState(context.Background(), newer); err != nil {
+		t.Fatalf("SaveSessionState(newer) error = %v", err)
+	}
+
+	ended := makeSessionState("session-complete-ended", session.PhaseIdle)
+	ended.StartedAt = now.Add(-2 * time.Hour)
+	endedAt := now.Add(-time.Minute)
+	ended.EndedAt = &endedAt
+	if err := strategy.SaveSessionState(context.Background(), ended); err != nil {
+		t.Fatalf("SaveSessionState(ended) error = %v", err)
+	}
+
+	// Drive the real cobra completion path: `session stop <TAB>`.
+	cmd := newSessionsCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"__complete", "stop", ""})
+	if err := cmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("__complete execution error = %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("completion output = %q, want 1 completion + directive (ended session filtered out)", stdout.String())
+	}
+	if directive := lines[1]; directive != ":4" {
+		t.Fatalf("directive line = %q, want :4 (NoFileComp)", directive)
+	}
+
+	// Only the active session, annotated with prompt title + metadata.
+	if want := "session-complete-newer\tfix the login bug — Gemini CLI · (unknown) · idle"; lines[0] != want {
+		t.Errorf("completion = %q, want %q", lines[0], want)
+	}
+}
+
+func TestCompleteSessionIDs_NoSessions(t *testing.T) {
+	setupStopTestRepo(t)
+
+	cmd := newSessionsCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"__complete", "stop", ""})
+	if err := cmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("__complete execution error = %v", err)
+	}
+	if want := ":4\n"; stdout.String() != want {
+		t.Fatalf("completion output = %q, want %q (no sessions, NoFileComp)", stdout.String(), want)
+	}
+}
+
+func TestCompleteSessionIDs_OutsideGitRepo(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+	paths.ClearWorktreeRootCache()
+	session.ClearGitCommonDirCache()
+
+	cmd := newStopCmd()
+	cmd.SetContext(context.Background())
+	got, directive := completeSessionIDs(cmd, nil, "")
+	if len(got) != 0 || directive != cobra.ShellCompDirectiveNoFileComp {
+		t.Fatalf("outside a git repo: want (empty, NoFileComp), got (%v, %v)", got, directive)
+	}
+}
+
+func TestCompleteSessionIDs_SecondArg(t *testing.T) {
+	setupStopTestRepo(t)
+
+	cmd := newStopCmd()
+	cmd.SetContext(context.Background())
+	got, directive := completeSessionIDs(cmd, []string{"already-typed"}, "")
+	if got != nil || directive != cobra.ShellCompDirectiveNoFileComp {
+		t.Fatalf("with an arg present, want (nil, NoFileComp), got (%v, %v)", got, directive)
+	}
+}
+
+func TestSessionCompletionDescription(t *testing.T) {
+	tests := []struct {
+		name  string
+		state *strategy.SessionState
+		want  string
+	}{
+		{
+			name: "prompt title with metadata",
+			state: &strategy.SessionState{
+				LastPrompt: "refactor the auth middleware",
+				AgentType:  agent.AgentTypeClaudeCode,
+				WorktreeID: "wt-1",
+				Phase:      session.PhaseIdle,
+			},
+			want: "refactor the auth middleware — Claude Code · wt-1 · idle",
+		},
+		{
+			name: "no prompt falls back to metadata",
+			state: &strategy.SessionState{
+				AgentType: agent.AgentTypeGemini,
+				Phase:     session.PhaseIdle,
+			},
+			want: "Gemini CLI · (unknown) · idle",
+		},
+		{
+			name: "ended status",
+			state: &strategy.SessionState{
+				LastPrompt: "tidy up",
+				EndedAt:    &time.Time{},
+			},
+			want: "tidy up — (unknown) · ended",
+		},
+		{
+			name: "control whitespace flattened",
+			state: &strategy.SessionState{
+				LastPrompt: "multi\nline\tprompt",
+				Phase:      session.PhaseIdle,
+			},
+			want: "multi line prompt — (unknown) · idle",
+		},
+		{
+			name: "long prompt truncated",
+			state: &strategy.SessionState{
+				LastPrompt: strings.Repeat("a", 100),
+				Phase:      session.PhaseIdle,
+			},
+			want: strings.Repeat("a", 57) + "... — (unknown) · idle",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := sessionCompletionDescription(tt.state)
+			if got != tt.want {
+				t.Errorf("sessionCompletionDescription() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

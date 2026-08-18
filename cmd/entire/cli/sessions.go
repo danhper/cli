@@ -218,7 +218,8 @@ Examples:
   entire sessions stop <session-id>        Stop a specific session by ID
   entire sessions stop --all               Stop all active sessions
   entire sessions stop --force             Skip confirmation prompt`,
-		Args: cobra.MaximumNArgs(1),
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: completeSessionIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 
@@ -319,6 +320,64 @@ func sessionPhaseLabel(s *strategy.SessionState) string {
 		return string(session.PhaseIdle)
 	}
 	return status
+}
+
+// completeSessionIDs is the ValidArgsFunction for commands taking a session ID
+// positional (info, tokens, stop, attach). It offers the IDs of every *active*
+// session, each annotated (shell-completion description, after a tab) with the
+// session's last prompt as its title plus agent · worktree · status. Errors
+// are swallowed because completion runs on every TAB press; a failed read
+// (e.g. not a git repository) just yields no suggestions.
+func completeSessionIDs(cmd *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		// Session ID is a single positional; nothing to complete past it.
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	states, err := strategy.ListSessionStates(cmd.Context())
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return sessionIDCompletions(states), cobra.ShellCompDirectiveNoFileComp
+}
+
+// sessionIDCompletions turns session states into shell-completion entries:
+// only active sessions (filterActiveSessions, the same predicate as
+// `entire status`), newest first (matching `session list`), each annotated
+// with its description. Shared by every command that completes session IDs.
+func sessionIDCompletions(states []*strategy.SessionState) []string {
+	active := filterActiveSessions(states)
+	sort.Slice(active, func(i, j int) bool {
+		return active[i].StartedAt.After(active[j].StartedAt)
+	})
+	out := make([]string, 0, len(active))
+	for _, s := range active {
+		out = append(out, s.SessionID+"\t"+sessionCompletionDescription(s))
+	}
+	return out
+}
+
+// sessionCompletionDescription renders the one-line description shown next to
+// a session ID in shell completion. The session's last prompt acts as its
+// title (matching the card view in `session list`); when absent the entry is
+// just the metadata. User content (prompts) can contain control whitespace,
+// which would break the shell's tab-separated value/description parsing, so
+// newlines and tabs are flattened to spaces.
+func sessionCompletionDescription(s *strategy.SessionState) string {
+	parts := make([]string, 0, 2)
+	if p := strings.TrimSpace(s.LastPrompt); p != "" {
+		parts = append(parts, stringutil.TruncateRunes(p, 60, "..."))
+	}
+	meta := make([]string, 0, 3)
+	if agentLabel := string(s.AgentType); agentLabel != "" {
+		meta = append(meta, agentLabel)
+	}
+	meta = append(meta, sessionWorktreeLabel(s), sessionPhaseLabel(s))
+	if len(meta) > 0 {
+		parts = append(parts, strings.Join(meta, " · "))
+	}
+	desc := strings.Join(parts, " — ")
+	desc = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ").Replace(desc)
+	return strings.TrimSpace(desc)
 }
 
 func newListCmd() *cobra.Command {
@@ -492,7 +551,8 @@ Examples:
   entire sessions info <session-id>
   entire sessions info <session-id> --json
   entire sessions info <session-id> --transcript > session.jsonl`,
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeSessionIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runSessionInfo(cmd.Context(), cmd, args[0], sessionOutputModeFromFlags(jsonFlag, transcriptFlag))
 		},
